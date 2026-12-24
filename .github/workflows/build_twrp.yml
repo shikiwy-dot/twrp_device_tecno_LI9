@@ -1,0 +1,158 @@
+name: Build TWRP for TECNO LI9
+
+on:
+  workflow_dispatch:
+    inputs:
+      MANIFEST_BRANCH:
+        description: 'TWRP Manifest Branch'
+        required: true
+        default: 'twrp-14.1'
+        type: choice
+        options:
+          - twrp-14.1
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build TWRP 14.1 (vendor_boot v4)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Free Disk Space
+        run: |
+          echo "Disk space before cleanup:"
+          df -h
+          sudo rm -rf /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache \
+            /usr/share/swift \
+            /usr/local/share/boost \
+            /usr/local/lib/node_modules \
+            /usr/share/miniconda \
+            /usr/local/share/chromium \
+            /usr/local/share/powershell \
+            /usr/local/aws-cli
+          sudo docker image prune --all --force || true
+          echo "Disk space after cleanup:"
+          df -h
+
+      - name: Configure ZRAM (12 GB) + Swap (24 GB)
+        run: |
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile /swapfile || true
+          if sudo modprobe zram num_devices=1 2>/dev/null; then
+            echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1 || echo lz4 | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1 || true
+            echo 12G | sudo tee /sys/block/zram0/disksize >/dev/null
+            sudo mkswap /dev/zram0
+            sudo swapon -p 100 /dev/zram0
+          fi
+          sudo fallocate -l 24G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon -p 10 /swapfile
+          sudo sysctl -w vm.swappiness=60
+          free -h
+          swapon --show
+          df -h
+
+      - name: Checkout Device Tree
+        uses: actions/checkout@v4
+        with:
+          path: device/tecno/LI9
+
+      - name: Set up Environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git-core gnupg flex bison build-essential zip curl zlib1g-dev \
+            libc6-dev-i386 libncurses5 x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev \
+            libxml2 libxml2-utils xsltproc unzip fontconfig libssl-dev bc cpio rsync python3 python-is-python3 lz4 liblz4-tool
+          mkdir -p ~/bin
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> $GITHUB_PATH
+          git config --global user.name "Builder"
+          git config --global user.email "builder@github.com"
+          git config --global --add safe.directory "*"
+
+      - name: Sync TWRP 14.1 Manifest
+        run: |
+          mkdir -p ~/twrp
+          cd ~/twrp
+          BRANCH="${{ github.event.inputs.MANIFEST_BRANCH }}"
+          if [ -z "$BRANCH" ]; then
+            BRANCH="twrp-14.1"
+          fi
+          ~/bin/repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b "$BRANCH"
+          ~/bin/repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
+          echo "Applying TWRP 14.1 Gerrit fixes (8745 fscrypt/libtar + 8739 task_profiles)..."
+          (
+            cd ~/twrp/bootable/recovery
+            git fetch https://gerrit.twrp.me/android_bootable_recovery refs/changes/45/8745/16
+            git checkout FETCH_HEAD
+            git fetch https://gerrit.twrp.me/android_bootable_recovery refs/changes/39/8739/4
+            git cherry-pick FETCH_HEAD || git cherry-pick --abort
+            git log -n 4 --oneline
+          )
+          rm -rf ~/twrp/.repo
+          df -h
+
+      - name: Copy Device Tree into Build Tree
+        run: |
+          mkdir -p ~/twrp/device/tecno/
+          cp -r "$GITHUB_WORKSPACE/device/tecno/LI9" ~/twrp/device/tecno/LI9
+          chmod +x ~/twrp/device/tecno/LI9/recovery/root/system/bin/twrp_trustonic_setup.sh
+
+      - name: Patch Build System for rsync & -ndk_platform
+        run: |
+          sed -i 's/rsync -a --exclude=sdcard/rsync -a --force --exclude=sdcard --exclude=\/root\/vendor --exclude=root\/vendor --exclude=\/root\/product --exclude=root\/product --exclude=\/root\/system_ext --exclude=root\/system_ext --exclude=\/root\/odm --exclude=root\/odm/g' ~/twrp/build/make/core/Makefile || true
+          sed -i 's/-ndk_platform/-ndk/g' \
+            ~/twrp/bootable/recovery/Android.mk \
+            ~/twrp/bootable/recovery/libtar/Android.mk
+
+      - name: Build TWRP (vendorbootimage)
+        run: |
+          cd ~/twrp
+          source build/envsetup.sh
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export GOGC=50
+          export GOMEMLIMIT=14GiB
+          lunch twrp_LI9-ap2a-eng \
+            || lunch twrp_LI9-ap1a-eng \
+            || lunch twrp_LI9-trunk_staging-eng \
+            || lunch twrp_LI9-eng \
+            || lunch twrp_LI9-userdebug
+          if command -v mka >/dev/null 2>&1; then
+            mka vendorbootimage -j4
+          else
+            m vendorbootimage -j4
+          fi
+
+      - name: Repack Dual-Ramdisk vendor_boot & Verify
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          python3 "$GITHUB_WORKSPACE/device/tecno/LI9/scripts/repack_vendor_boot.py" "$HOME/twrp" "$GITHUB_WORKSPACE/output"
+          cp ~/twrp/out/target/product/LI9/vendor_boot.img "$GITHUB_WORKSPACE/output/raw-aosp-vendor_boot.img" || true
+          cp ~/twrp/out/target/product/LI9/ramdisk-recovery.img "$GITHUB_WORKSPACE/output/ramdisk-recovery.img" || true
+          ls -lh "$GITHUB_WORKSPACE/output"
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TWRP-TECNO-LI9-vendor_boot
+          path: output/*
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: TWRP 14.1 TECNO LI9 (Build #${{ github.run_number }})
+          body: |
+            Automated TWRP 14.1 build for TECNO LI9 (Pova 6 Pro 5G / mt6833 / Android 15 / Trustonic KeyMint 3.0).
+            - Dual-ramdisk `vendor_boot` v4: preserves stock `Ramdisk[0]` (`PLATFORM`) and stock `dtb` identically.
+            - `twrp-TECNO-LI9-vendor_boot.img` is padded to 64 MB with an AVB hash footer.
+          files: output/twrp-TECNO-LI9-vendor_boot.img

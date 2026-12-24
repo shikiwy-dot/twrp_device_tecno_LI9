@@ -1,0 +1,17 @@
+# Trustonic TEE driver
+/dev/mobicore             0600   system     system
+/dev/mobicore-user        0666   system     system
+/dev/t-base-tui           0666   system     system
+/dev/teeperf              0660   system     system
+
+# Display / DRM
+/dev/dri/card0            0660   system     system
+
+# Touch
+/dev/touch                0660   root       system
+
+# UFS
+/dev/block/sda            0660   root       system
+/dev/block/sdb            0660   root       system
+/dev/block/sdc            0660   root       system
+/dev/ufs_cdev             0660   root       system

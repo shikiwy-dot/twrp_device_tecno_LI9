@@ -1,0 +1,15 @@
+# Start the ROM-matched Trustonic TEE stack without blocking init.
+# Waits until TWRP creates logical vendor mapping, then mounts stock vendor
+# stably and starts mcDriverDaemon, vendor.trustonic.tee-service, KeyMint 3.0,
+# and Gatekeeper.
+
+on init
+    start twrp.trustonic.setup
+
+service twrp.trustonic.setup /system/bin/sh /system/bin/twrp_trustonic_setup.sh
+    class core
+    user root
+    group root system
+    seclabel u:r:recovery:s0
+    oneshot
+    disabled
