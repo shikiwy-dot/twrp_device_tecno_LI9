@@ -6,7 +6,5 @@ ro.product.name=LI9-OP
 ro.hardware.gatekeeper=trustonic
 ro.crypto.volume.filenames_mode=aes-256-cts
 ro.crypto.metadata.enabled=true
-ro.vendor.build.security_patch=2025-10-01
-ro.build.version.security_patch=2025-10-01
 ro.sf.lcd_density=440
 sys.usb.controller=musb-hdrc

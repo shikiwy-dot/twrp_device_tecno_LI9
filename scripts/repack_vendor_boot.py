@@ -95,7 +95,8 @@ def main() -> None:
     device_dir = os.path.join(twrp_root, "device/tecno/LI9")
     mkbootimg = os.path.join(twrp_root, "system/tools/mkbootimg/mkbootimg.py")
     unpack_bootimg = os.path.join(twrp_root, "system/tools/mkbootimg/unpack_bootimg.py")
-    avbtool = os.path.join(twrp_root, "external/avb/avbtool.py")
+    avbtool_py = os.path.join(twrp_root, "external/avb/avbtool.py")
+    avbtool_bin = os.path.join(twrp_root, "out/host/linux-x86/bin/avbtool")
     avb_key = os.path.join(twrp_root, "external/avb/test/data/testkey_rsa2048.pem")
 
     plat_ramdisk = os.path.join(device_dir, "prebuilt/ramdisk_platform.lz4")
@@ -140,8 +141,15 @@ def main() -> None:
     print("[repack] Running:", " ".join(cmd))
     subprocess.run(cmd, check=True)
 
-    avb_cmd = [
-        "python3", avbtool, "add_hash_footer",
+    if os.path.exists(avbtool_py):
+        avb_prefix = ["python3", avbtool_py]
+    elif os.path.exists(avbtool_bin):
+        avb_prefix = [avbtool_bin]
+    else:
+        raise FileNotFoundError("Neither external/avb/avbtool.py nor out/host/linux-x86/bin/avbtool found")
+
+    avb_cmd = avb_prefix + [
+        "add_hash_footer",
         "--image", final_img,
         "--partition_size", "67108864",
         "--partition_name", "vendor_boot",
