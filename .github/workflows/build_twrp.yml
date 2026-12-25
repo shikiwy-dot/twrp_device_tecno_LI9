@@ -130,7 +130,7 @@ jobs:
         id: objects
         continue-on-error: true
         with:
-          path: ~/.cache/li9-ccache
+          path: ~/twrp/out/li9-ccache
           key: li9-14-cc-v1-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             li9-14-cc-v1-${{ runner.arch }}-
@@ -139,14 +139,14 @@ jobs:
         id: compile
         run: |
           cd "$HOME/twrp"
-          bash "$GITHUB_WORKSPACE/device/tecno/LI9/scripts/compile_li9.sh"
+          bash "$GITHUB_WORKSPACE/device/tecno/LI9/scripts/run_li9.sh"
 
       - name: Check compiler cache usage
         if: ${{ !cancelled() && (steps.compile.outcome == 'success' || steps.compile.outcome == 'failure') }}
         id: stats
         continue-on-error: true
         run: |
-          export CCACHE_DIR="$HOME/.cache/li9-ccache"
+          export CCACHE_DIR="$HOME/twrp/out/li9-ccache"
           ccache -s | tee -a "$GITHUB_STEP_SUMMARY"
           if find "$CCACHE_DIR" -type f -name '*R' -print -quit | grep -q .; then
             echo 'objects=yes' >> "$GITHUB_OUTPUT"
@@ -159,7 +159,7 @@ jobs:
         uses: actions/cache/save@v5
         continue-on-error: true
         with:
-          path: ~/.cache/li9-ccache
+          path: ~/twrp/out/li9-ccache
           key: li9-14-cc-v1-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Stage recovery build for local validation

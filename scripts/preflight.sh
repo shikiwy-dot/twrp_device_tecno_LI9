@@ -2,6 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bash -n recovery/root/system/bin/twrp_trustonic_setup.sh
+bash -n scripts/compile_li9.sh
+bash -n scripts/run_li9.sh
+bash scripts/test_retry.sh
 for patch in patches/recovery.patch patches/vold.patch; do
     git apply --numstat "$patch" >/dev/null
 done
