@@ -111,7 +111,8 @@ TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/recovery/root/system/etc/recovery.fstab
 TARGET_SYSTEM_PROP += $(DEVICE_PATH)/system.prop
 
 # Crypto & Security Patch
-PLATFORM_VERSION := 15
+# TeamWin android-14.1 build identifier. LI9 runtime properties are set during local repacking.
+PLATFORM_VERSION := 99.87.36
 PLATFORM_VERSION_LAST_STABLE := $(PLATFORM_VERSION)
 PLATFORM_SECURITY_PATCH := 2025-10-01
 VENDOR_SECURITY_PATCH := $(PLATFORM_SECURITY_PATCH)

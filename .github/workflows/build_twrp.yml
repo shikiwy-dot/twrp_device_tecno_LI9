@@ -89,6 +89,12 @@ jobs:
           fi
           ~/bin/repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b "$BRANCH"
           ~/bin/repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
+          # Check against this branch's CTS release list before starting Soong.
+          id=$(awk '/^PLATFORM_VERSION := / {print $3}' "$GITHUB_WORKSPACE/device/tecno/LI9/BoardConfig.mk")
+          test -n "$id"
+          grep -Fxq "$id" cts/tests/tests/os/assets/platform_releases.txt || {
+            echo "Unsupported TeamWin platform release $id"; exit 1
+          }
           echo "Applying LI9 changes to TWRP 8745/16 with task_profiles..."
           (
             cd ~/twrp/bootable/recovery
