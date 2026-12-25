@@ -39,6 +39,15 @@
  	DataManager::SetValue(TW_CRYPTO_PASSWORD, "");
  	DataManager::SetValue("tw_crypto_display", "");
  	return true;
+@@ -3048,7 +3048,7 @@
+ 		}
+ 	}
+ 
+-	if (Has_Data_Media) {
++	if (Has_Data_Media && (!Is_Encrypted || Is_Decrypted)) {
+ 		if (Mount(Display_Error)) {
+ 			Used = backup_exclusions.Get_Folder_Size(Mount_Point);
+ 			Backup_Size = Used;
 --- a/partitionmanager.cpp
 +++ b/partitionmanager.cpp
 @@ -126,7 +126,7 @@

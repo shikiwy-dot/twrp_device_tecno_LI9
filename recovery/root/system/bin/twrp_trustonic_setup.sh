@@ -142,12 +142,19 @@ fi
 grep -qx 'ro.vendor.build.security_patch=2025-10-01' /mnt/vendor_real/build.prop || {
     log "Unsupported vendor security patch"; exit 1
 }
-# Do not create directories under userdata or change persist permissions.
+# Mount persist RW with exact stock Android 15 options so Trustonic Gatekeeper
+# can update failure_records.dat in-place without changing owner/mode/SELinux label.
+# Never create files/directories under userdata or chown/chmod persist.
 mkdir -p /mnt/vendor/persist
 if ! grep -q ' /mnt/vendor/persist ' /proc/mounts; then
-    mount -t ext4 -o ro,noload /dev/block/by-name/persist /mnt/vendor/persist || exit 1
+    mount -t ext4 -o rw,nosuid,nodev,noatime,nodelalloc,noauto_da_alloc,commit=1 /dev/block/by-name/persist /mnt/vendor/persist || exit 1
+elif grep -qE ' /mnt/vendor/persist [^ ]+ [^ ]*\bro\b' /proc/mounts; then
+    mount -o remount,rw /mnt/vendor/persist || exit 1
 fi
-[ -d /mnt/vendor/persist/mcRegistry ] || exit 1
+log "persist mount: $(grep ' /mnt/vendor/persist ' /proc/mounts)"
+[ -d /mnt/vendor/persist/mcRegistry ] || { log "fatal: missing /mnt/vendor/persist/mcRegistry"; exit 1; }
+[ -f /mnt/vendor/persist/mcRegistry/Store_1.tf ] || log "warn: Store_1.tf missing"
+[ -f /mnt/vendor/persist/mcRegistry/failure_records.dat ] || log "warn: failure_records.dat missing"
 
 for node in /dev/mobicore /dev/mobicore-user /dev/t-base-tui /dev/teeperf; do
     if [ -e "$node" ]; then
@@ -161,6 +168,7 @@ done
 
 # Use the same libbinder as recovery's service manager.
 mkdir -p /tmp/vlibs || exit 1
+chmod 0755 /tmp/vlibs || exit 1
 ln -sf /system/lib64/libbinder.so /tmp/vlibs/libbinder.so || exit 1
 export LD_LIBRARY_PATH="/tmp/vlibs:/mnt/vendor_real/lib64:/system/lib64"
 log "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
@@ -172,11 +180,24 @@ if [ ! -d /vendor/app/mcRegistry ]; then
     log "bind-mounted /vendor/app rc=$?"
 fi
 
-# Collect all .drbin files from vendor mcRegistry
+# Only ROM-configured drivers present on this LI9, in OEM order.
 set -- /mnt/vendor_real/bin/mcDriverDaemon --P1 /mnt/vendor/persist/mcRegistry
-for drbin in /mnt/vendor_real/app/mcRegistry/*.drbin; do
-    [ -f "$drbin" ] && set -- "$@" -r "$drbin"
-done
+[ -f "/mnt/vendor_real/app/mcRegistry/06090000000000000000000000000000.drbin" ] && [ ! -L "/mnt/vendor_real/app/mcRegistry/06090000000000000000000000000000.drbin" ] || exit 1
+set -- "$@" -r "/mnt/vendor_real/app/mcRegistry/06090000000000000000000000000000.drbin"
+[ -f "/mnt/vendor_real/app/mcRegistry/020f0000000000000000000000000000.drbin" ] && [ ! -L "/mnt/vendor_real/app/mcRegistry/020f0000000000000000000000000000.drbin" ] || exit 1
+set -- "$@" -r "/mnt/vendor_real/app/mcRegistry/020f0000000000000000000000000000.drbin"
+[ -f "/mnt/vendor_real/app/mcRegistry/05120000000000000000000000000001.drbin" ] && [ ! -L "/mnt/vendor_real/app/mcRegistry/05120000000000000000000000000001.drbin" ] || exit 1
+set -- "$@" -r "/mnt/vendor_real/app/mcRegistry/05120000000000000000000000000001.drbin"
+[ -f "/mnt/vendor_real/app/mcRegistry/05070000000000000000000000000000.drbin" ] && [ ! -L "/mnt/vendor_real/app/mcRegistry/05070000000000000000000000000000.drbin" ] || exit 1
+set -- "$@" -r "/mnt/vendor_real/app/mcRegistry/05070000000000000000000000000000.drbin"
+[ -f "/mnt/vendor_real/app/mcRegistry/030c0000000000000000000000000000.drbin" ] && [ ! -L "/mnt/vendor_real/app/mcRegistry/030c0000000000000000000000000000.drbin" ] || exit 1
+set -- "$@" -r "/mnt/vendor_real/app/mcRegistry/030c0000000000000000000000000000.drbin"
+[ -f "/mnt/vendor_real/app/mcRegistry/40188311faf343488db888ad39496f9a.drbin" ] && [ ! -L "/mnt/vendor_real/app/mcRegistry/40188311faf343488db888ad39496f9a.drbin" ] || exit 1
+set -- "$@" -r "/mnt/vendor_real/app/mcRegistry/40188311faf343488db888ad39496f9a.drbin"
+[ -f "/mnt/vendor_real/app/mcRegistry/5020170115e016302017012521300000.drbin" ] && [ ! -L "/mnt/vendor_real/app/mcRegistry/5020170115e016302017012521300000.drbin" ] || exit 1
+set -- "$@" -r "/mnt/vendor_real/app/mcRegistry/5020170115e016302017012521300000.drbin"
+[ -f "/mnt/vendor_real/app/mcRegistry/07210000000000000000000000000000.drbin" ] && [ ! -L "/mnt/vendor_real/app/mcRegistry/07210000000000000000000000000000.drbin" ] || exit 1
+set -- "$@" -r "/mnt/vendor_real/app/mcRegistry/07210000000000000000000000000000.drbin"
 
 if ! start_service mobicore "$@"; then
     log "fatal: mobicore direct service failed"

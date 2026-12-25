@@ -143,3 +143,4 @@ TW_NO_EXFAT_FUSE := true
 TW_EXTRA_LANGUAGES := true
 TW_NO_CPU_TEMP := true
 TW_INPUT_BLACKLIST := "hbtp_vm"
+TW_EXCLUDE_APEX := true
