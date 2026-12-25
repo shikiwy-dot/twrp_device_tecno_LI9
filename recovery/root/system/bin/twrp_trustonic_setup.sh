@@ -13,6 +13,8 @@ touch_log() {
     echo "$(cut -d' ' -f1 /proc/uptime) $*" >> "$TOUCH_LOG"
 }
 
+umask 077
+
 start_service() {
     service_name=$1
     shift
@@ -54,15 +56,18 @@ try_insmod() {
     if [ "$rc" -eq 0 ] || echo "$out" | grep -qi "file exists"; then
         return 0
     fi
+    touch_log "insmod $ko_path rc=$rc out=$out"
     return 1
 }
 
 touch_setup() {
     : > "$TOUCH_LOG"
     touch_log "start pid $$"
+    touch_log "initial input devices:"
+    cat /proc/bus/input/devices >> "$TOUCH_LOG" 2>&1 || true
 
-    if grep -qiE "mtk-tpd|touch|focal|ft3683|gt9896" /proc/bus/input/devices 2>/dev/null; then
-        touch_log "touch input already registered by platform ramdisk"
+    if grep -qiE "mtk-tpd|focal|ft3683|gt9896" /proc/bus/input/devices 2>/dev/null; then
+        touch_log "touch input already registered by patched platform ramdisk"
         return 0
     fi
 
@@ -72,7 +77,7 @@ touch_setup() {
         fi
     done
 
-    if grep -qiE "mtk-tpd|touch|focal|ft3683|gt9896" /proc/bus/input/devices 2>/dev/null; then
+    if grep -qiE "mtk-tpd|focal|ft3683|gt9896" /proc/bus/input/devices 2>/dev/null; then
         touch_log "touch registered after /lib/modules insmod"
         return 0
     fi
@@ -84,11 +89,6 @@ touch_setup() {
         sleep 0.1
         dlkm_attempts=$((dlkm_attempts + 1))
     done
-    if [ ! -e "$dlkm_device" ]; then
-        for cand in /dev/block/mapper/vendor_dlkm /dev/block/mapper/vendor_dlkm_a /dev/block/mapper/vendor_dlkm_b; do
-            [ -e "$cand" ] && dlkm_device="$cand" && break
-        done
-    fi
     if [ -e "$dlkm_device" ]; then
         mkdir -p /mnt/vendor_dlkm_real
         mount -t erofs -o ro "$dlkm_device" /mnt/vendor_dlkm_real 2>/dev/null || \
@@ -97,6 +97,8 @@ touch_setup() {
             try_insmod "$ko" && touch_log "loaded $ko from vendor_dlkm"
         done
     fi
+    touch_log "final input devices:"
+    cat /proc/bus/input/devices >> "$TOUCH_LOG" 2>&1 || true
     touch_log "touch_setup done"
 }
 
@@ -104,6 +106,7 @@ touch_setup() {
 log "start pid $$"
 
 touch_setup &
+setprop recovery.trustonic.ready 0
 
 # Ensure mcDrvModule is loaded
 if [ ! -e /dev/mobicore ]; then
@@ -111,6 +114,10 @@ if [ ! -e /dev/mobicore ]; then
 fi
 
 slot_suffix=$(getprop ro.boot.slot_suffix)
+case "$slot_suffix" in
+    _a|_b) ;;
+    *) log "Unknown slot"; exit 1 ;;
+esac
 vendor_device="/dev/block/mapper/vendor${slot_suffix}"
 attempts=0
 while [ ! -e "$vendor_device" ] && [ "$attempts" -lt 1200 ]; do
@@ -119,56 +126,28 @@ while [ ! -e "$vendor_device" ] && [ "$attempts" -lt 1200 ]; do
 done
 
 if [ ! -e "$vendor_device" ]; then
-    for candidate in /dev/block/mapper/vendor_a /dev/block/mapper/vendor_b /dev/block/mapper/vendor; do
-        if [ -e "$candidate" ]; then
-            vendor_device="$candidate"
-            break
-        fi
-    done
-fi
-
-if [ ! -e "$vendor_device" ]; then
     log "fatal: no logical vendor device after ${attempts}00ms"
     exit 1
 fi
 log "using $vendor_device after ${attempts}00ms"
 
 mkdir -p /mnt/vendor_real
-if ! mountpoint -q /mnt/vendor_real 2>/dev/null; then
+if ! grep -q ' /mnt/vendor_real ' /proc/mounts; then
     mount -t erofs -o ro "$vendor_device" /mnt/vendor_real || \
         mount -t ext4 -o ro "$vendor_device" /mnt/vendor_real
     log "mounted vendor payload rc=$?"
 fi
 
-# Sync real ROM security patch & device props for KeyMint rollback checks
-if command -v resetprop >/dev/null 2>&1; then
-    if [ -f /mnt/vendor_real/build.prop ]; then
-        real_vpatch=$(grep -m1 '^ro.vendor.build.security_patch=' /mnt/vendor_real/build.prop | cut -d= -f2)
-        if [ -n "$real_vpatch" ]; then
-            resetprop ro.vendor.build.security_patch "$real_vpatch"
-            resetprop ro.build.version.security_patch "$real_vpatch"
-            log "applied real security_patch=$real_vpatch"
-        fi
-    fi
-    resetprop ro.product.device "TECNO-LI9"
-    resetprop ro.product.model "TECNO LI9"
-    resetprop ro.product.brand "TECNO"
-    resetprop ro.product.manufacturer "TECNO"
-    resetprop ro.product.name "LI9-OP"
-    resetprop ro.hardware.gatekeeper "trustonic"
-fi
-
-# Mount persist RW for Trustonic mcRegistry
+# This port was tested against the LI9 Android 15 October SPL only.
+grep -qx 'ro.vendor.build.security_patch=2025-10-01' /mnt/vendor_real/build.prop || {
+    log "Unsupported vendor security patch"; exit 1
+}
+# Do not create directories under userdata or change persist permissions.
 mkdir -p /mnt/vendor/persist
-if ! mountpoint -q /mnt/vendor/persist 2>/dev/null; then
-    mount -t ext4 /dev/block/by-name/persist /mnt/vendor/persist
-    log "mounted persist read-write rc=$?"
+if ! grep -q ' /mnt/vendor/persist ' /proc/mounts; then
+    mount -t ext4 -o ro,noload /dev/block/by-name/persist /mnt/vendor/persist || exit 1
 fi
-
-mkdir -p /mnt/vendor/persist/mcRegistry /data/vendor/mcRegistry
-chown system:system /mnt/vendor/persist /mnt/vendor/persist/mcRegistry /data/vendor/mcRegistry 2>/dev/null
-chmod 0771 /mnt/vendor/persist /mnt/vendor/persist/mcRegistry 2>/dev/null
-chmod 0775 /data/vendor/mcRegistry 2>/dev/null
+[ -d /mnt/vendor/persist/mcRegistry ] || exit 1
 
 for node in /dev/mobicore /dev/mobicore-user /dev/t-base-tui /dev/teeperf; do
     if [ -e "$node" ]; then
@@ -180,12 +159,17 @@ done
 [ -e /dev/t-base-tui ] && chmod 0666 /dev/t-base-tui 2>/dev/null
 [ -e /dev/teeperf ] && chmod 0660 /dev/teeperf 2>/dev/null
 
-export LD_LIBRARY_PATH="/system/lib64:/mnt/vendor_real/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Use the same libbinder as recovery's service manager.
+mkdir -p /tmp/vlibs || exit 1
+ln -sf /system/lib64/libbinder.so /tmp/vlibs/libbinder.so || exit 1
+export LD_LIBRARY_PATH="/tmp/vlibs:/mnt/vendor_real/lib64:/system/lib64"
 log "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
 
-mkdir -p /vendor/bin
-if ! mountpoint -q /vendor/bin 2>/dev/null; then
-    mount -o bind /mnt/vendor_real/bin /vendor/bin 2>/dev/null || true
+# mcDriverDaemon hardcodes /vendor/app/mcRegistry; bind-mount only if missing
+if [ ! -d /vendor/app/mcRegistry ]; then
+    mkdir -p /vendor/app
+    mount -o bind /mnt/vendor_real/app /vendor/app || exit 1
+    log "bind-mounted /vendor/app rc=$?"
 fi
 
 # Collect all .drbin files from vendor mcRegistry
@@ -205,27 +189,15 @@ if ! wait_property ro.vendor.trustonic.ready true 300; then
     exit 1
 fi
 
-# Wait for TWRP's fstab vendor-probe cycle to settle
-attempts=0
-while ! grep -qE "Settings storage is|Backup folder set to" /tmp/recovery.log 2>/dev/null && [ "$attempts" -lt 150 ]; do
-    sleep 0.1
-    attempts=$((attempts + 1))
-done
-log "recovery probe wait finished at ${attempts}00ms"
-
-mkdir -p /vendor/bin /vendor/app
-mountpoint -q /vendor/bin 2>/dev/null || mount -o bind /mnt/vendor_real/bin /vendor/bin || true
-mountpoint -q /vendor/app 2>/dev/null || mount -o bind /mnt/vendor_real/app /vendor/app || true
-
+# Start Trustonic TEE, KeyMint 3.0, and Gatekeeper directly from /mnt/vendor_real
+# (no deadlock waiting for /tmp/recovery.log, and immune to /vendor mount churn)
 if [ -x /mnt/vendor_real/bin/hw/vendor.trustonic.tee-service ]; then
-    start_service vendor.trustonic.tee /mnt/vendor_real/bin/hw/vendor.trustonic.tee-service || true
+    start_service vendor.trustonic.tee /mnt/vendor_real/bin/hw/vendor.trustonic.tee-service || exit 1
 fi
 
 KEYMINT_BIN=""
 for km in \
-    /vendor/bin/hw/android.hardware.security.keymint@3.0-service.trustonic_norkp \
     /mnt/vendor_real/bin/hw/android.hardware.security.keymint@3.0-service.trustonic_norkp \
-    /vendor/bin/hw/android.hardware.security.keymint@3.0-service.trustonic \
     /mnt/vendor_real/bin/hw/android.hardware.security.keymint@3.0-service.trustonic; do
     if [ -x "$km" ]; then
         KEYMINT_BIN="$km"
@@ -241,7 +213,6 @@ keymint_pid=$last_service_pid
 
 GATEKEEPER_BIN=""
 for gk in \
-    /vendor/bin/hw/android.hardware.gatekeeper-service.trustonic \
     /mnt/vendor_real/bin/hw/android.hardware.gatekeeper-service.trustonic; do
     if [ -x "$gk" ]; then
         GATEKEEPER_BIN="$gk"

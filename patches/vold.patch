@@ -1,0 +1,273 @@
+--- a/Android.bp
++++ b/Android.bp
+@@ -175,6 +175,7 @@
+     },
+     shared_libs: [
+         "android.hardware.confirmationui@1.0",
++        "android.hardware.gatekeeper-V1-ndk",
+         "android.hardware.gatekeeper@1.0",
+         "android.hardware.health.storage@1.0",
+         "android.hardware.health.storage-V1-ndk",
+--- a/Decrypt.cpp
++++ b/Decrypt.cpp
+@@ -57,6 +57,9 @@
+ #include <aidl/android/system/keystore2/IKeystoreService.h>
+ #include <aidl/android/system/keystore2/ResponseCode.h>
+ #include <android/hardware/gatekeeper/1.0/IGatekeeper.h>
++#include <aidl/android/hardware/gatekeeper/IGatekeeper.h>
++#include <android-base/properties.h>
++#include <unistd.h>
+ 
+ #include <binder/IServiceManager.h>
+ #include <binder/IPCThreadState.h>
+@@ -463,16 +466,46 @@
+ 		}
+ 	}
+ 
+-	void copySqliteDb() {
+-		std::string keystore_path = "/tmp/misc/keystore/";
+-		std::string dst = keystore_path + "persistent.sqlite";
+-		std::string src = "/data/misc/keystore/persistent.sqlite";
+-		std::ifstream srcif(src.c_str(), std::ios::binary);
+-		std::ofstream dstof(dst.c_str(), std::ios::binary);
+-		printf("copying '%s' to '%s'\n", src.c_str(), dst.c_str());
+-		dstof << srcif.rdbuf();
+-		srcif.close();
+-		dstof.close();
++	// Only use the volatile recovery Keystore. Never replace a live SQLite DB.
++	bool copySqliteDb() {
++		using android::base::GetProperty;
++		using android::base::SetProperty;
++		using android::base::WaitForProperty;
++		const std::string src = "/data/misc/keystore/persistent.sqlite";
++		const std::string dst = "/tmp/misc/keystore/persistent.sqlite";
++		const auto timeout = std::chrono::seconds(6);
++		struct stat info{};
++		if (stat(src.c_str(), &info) != 0 || info.st_size < 100) return false;
++		// A nonempty journal requires a consistent snapshot, not a plain copy.
++		for (const char* suffix : {"-wal", "-journal"}) {
++			struct stat journal{};
++			if (stat((src + suffix).c_str(), &journal) == 0 && journal.st_size) return false;
++		}
++		std::ifstream in(src, std::ios::binary);
++		if (!in || chmod("/tmp/misc/keystore", 0700) != 0) return false;
++		std::ofstream out(dst + ".new", std::ios::binary | std::ios::trunc);
++		out << in.rdbuf();
++		out.close();
++		struct stat staged{};
++		if (!out || stat((dst + ".new").c_str(), &staged) != 0 ||
++		    staged.st_size != info.st_size || chmod((dst + ".new").c_str(), 0600) != 0)
++			return false;
++		if (GetProperty("init.svc.keystore2", "") != "stopped" &&
++		    (!SetProperty("ctl.stop", "keystore2") ||
++		     !WaitForProperty("init.svc.keystore2", "stopped", timeout))) return false;
++		bool ready = true;
++		for (const char* suffix : {"-wal", "-shm", "-journal"}) {
++			if (unlink((dst + suffix).c_str()) != 0 && errno != ENOENT) ready = false;
++		}
++		if (ready && rename((dst + ".new").c_str(), dst.c_str()) != 0) ready = false;
++		if (!SetProperty("ctl.start", "keystore2") ||
++		    !WaitForProperty("init.svc.keystore2", "running", timeout)) return false;
++		for (int i = 0; ready && i < 60; ++i) {
++			::ndk::SpAIBinder service(AServiceManager_checkService("android.security.authorization"));
++			if (service.get()) return true;
++			usleep(100000);
++		}
++		return false;
+ 	}
+ 
+ 	/* C++ replacement for function of the same name
+@@ -543,6 +576,7 @@
+ 			ks2::KeyEntryResponse keyEntryResponse;
+ 			::ndk::SpAIBinder keystoreBinder(AServiceManager_checkService("android.system.keystore2.IKeystoreService/default"));
+ 			auto keystore = ks2::IKeystoreService::fromBinder(keystoreBinder);
++			if (!keystore) return disk_decryption_secret_key;
+ 			auto rc = keystore->getKeyEntry(keyDescriptor(keystore_alias), &keyEntryResponse);
+ 			if (!rc.isOk()) {
+ 				auto error = unwrapError(rc);
+@@ -571,6 +605,7 @@
+ 				return disk_decryption_secret_key;
+ 			}
+ 
++			if (!optPlaintext || optPlaintext->size() < 28) return disk_decryption_secret_key;
+ 			size_t keystore_result_size = optPlaintext->size();
+ 			unsigned char* keystore_result = (unsigned char*)malloc(keystore_result_size);
+ 			if (!keystore_result) {
+@@ -715,7 +750,6 @@
+ 			return Free_Return(retval, weaver_key, &pwd);
+ 		}
+ 	} else {
+-		android::keystore::copySqliteDb(); // early copy db for keystore
+ 		std::string defpassword = "default-password";
+ 		memcpy(password_token, defpassword.data(), defpassword.length());
+ 	}
+@@ -788,73 +822,36 @@
+ 		memcpy((void*)&application_id[0], (void*)&password_token[0], PASSWORD_TOKEN_SIZE);
+ 		memcpy((void*)&application_id[PASSWORD_TOKEN_SIZE], secdiscardable, SHA512_DIGEST_LENGTH);
+ 		if (Password != "!") {
+-			int ret = -1;
+-			bool request_reenroll = false;
+-			android::sp<android::hardware::gatekeeper::V1_0::IGatekeeper> gk_device;
+-			gk_device = ::android::hardware::gatekeeper::V1_0::IGatekeeper::getService();
+-			if (gk_device == nullptr) {
+-				printf("failed to get gatekeeper service\n");
+-				return Free_Return(retval, weaver_key, &pwd);
+-			}
+-			if (pwd.handle_len <= 0) {
+-				printf("no password handle supplied\n");
+-				return Free_Return(retval, weaver_key, &pwd);
+-			}
+-			android::hardware::hidl_vec<uint8_t> pwd_handle_hidl;
+-			pwd_handle_hidl.setToExternal(const_cast<uint8_t *>((const uint8_t *)pwd.password_handle), pwd.handle_len);
+-			void* gk_pwd_token = PersonalizedHashBinary(PERSONALIZATION_USER_GK_AUTH, (char*)&password_token[0], PASSWORD_TOKEN_SIZE);
+-			if (!gk_pwd_token) {
+-				printf("malloc error getting gatekeeper_key\n");
+-				return Free_Return(retval, weaver_key, &pwd);
+-			}
+-			android::hardware::hidl_vec<uint8_t> gk_pwd_token_hidl;
+-			GKResponse gkResponse;
+-			gk_pwd_token_hidl.setToExternal(const_cast<uint8_t *>((const uint8_t *)gk_pwd_token), SHA512_DIGEST_LENGTH);
+-			android::hardware::Return<void> hwRet =
+-				gk_device->verify(fakeUid(user_id), 0 /* challenge */,
+-								  pwd_handle_hidl,
+-								  gk_pwd_token_hidl,
+-								  [&gkResponse]
+-									// []
+-									(const android::hardware::gatekeeper::V1_0::GatekeeperResponse &rsp) {
+-										// ret = static_cast<int>(rsp.code); // propagate errors
+-										if (rsp.code >= android::hardware::gatekeeper::V1_0::GatekeeperStatusCode::STATUS_OK) {
+-											printf("GateKeeper status ok\n");
+-											gkResponse = GKResponse::ok({rsp.data.begin(), rsp.data.end()});
+-											const hw_auth_token_t* hwAuthToken =
+-												reinterpret_cast<const hw_auth_token_t*>(gkResponse.payload().data());
+-											HardwareAuthToken authToken;
+-											authToken.timestamp.milliSeconds = betoh64(hwAuthToken->timestamp);
+-											authToken.challenge = hwAuthToken->challenge;
+-											authToken.userId = hwAuthToken->user_id;
+-											authToken.authenticatorId = hwAuthToken->authenticator_id;
+-											authToken.authenticatorType = static_cast<HardwareAuthenticatorType>(
+-													betoh32(hwAuthToken->authenticator_type));
+-											authToken.mac.assign(&hwAuthToken->hmac[0], &hwAuthToken->hmac[32]);
+-											AIBinder* authzAIBinder = AServiceManager_getService("android.security.authorization");
+-											::ndk::SpAIBinder binder(authzAIBinder);
+-											auto service = aidl::android::security::authorization::IKeystoreAuthorization::fromBinder(binder);
+-											if (service == NULL) {
+-												printf("error: could not connect to keystore service\n");
+-												ALOGE("error: could not connect to keystore service\n");
+-											}
+-											auto binder_result = service->addAuthToken(authToken);
+-										}
+-										else {
+-											if (rsp.code == android::hardware::gatekeeper::V1_0::GatekeeperStatusCode::ERROR_RETRY_TIMEOUT) {
+-												printf("GateKeeper response timeout\n");
+-												gkResponse = GKResponse::retry(rsp.timeout);
+-											} else {
+-												printf("GateKeeper response error\n");
+-												gkResponse = GKResponse::error();
+-											}
+-										}
+-									}
+-								 );
+-			free(gk_pwd_token);
+-			if (!hwRet.isOk()) {
+-				printf("gatekeeper verification failed\n");
+-				return Free_Return(retval, weaver_key, &pwd);
++			// LI9 exposes the AIDL HAL. Use its typed token directly, exactly once.
++			using Gatekeeper = ::aidl::android::hardware::gatekeeper::IGatekeeper;
++			using Authz = ::aidl::android::security::authorization::IKeystoreAuthorization;
++			::ndk::SpAIBinder gate(AServiceManager_checkService(
++					"android.hardware.gatekeeper.IGatekeeper/default"));
++			::ndk::SpAIBinder auth(AServiceManager_checkService("android.security.authorization"));
++			auto gk = Gatekeeper::fromBinder(gate);
++			auto authz = Authz::fromBinder(auth);
++			if (!gk || !authz || !pwd.password_handle || pwd.handle_len <= 0) {
++				printf("Gatekeeper or Keystore authorization unavailable\n");
++				return Free_Return(false, weaver_key, &pwd);
++			}
++			auto* handle = static_cast<const uint8_t*>(pwd.password_handle);
++			auto* tokenData = static_cast<uint8_t*>(PersonalizedHashBinary(
++					PERSONALIZATION_USER_GK_AUTH, (char*)password_token, PASSWORD_TOKEN_SIZE));
++			if (!tokenData) return Free_Return(false, weaver_key, &pwd);
++			std::vector<uint8_t> provided(tokenData, tokenData + SHA512_DIGEST_LENGTH);
++			free(tokenData);
++			::aidl::android::hardware::gatekeeper::GatekeeperVerifyResponse response{};
++			auto status = gk->verify(fakeUid(user_id), 0,
++					std::vector<uint8_t>(handle, handle + pwd.handle_len), provided, &response);
++			if (!status.isOk() || (response.statusCode != Gatekeeper::STATUS_OK &&
++			                       response.statusCode != Gatekeeper::STATUS_REENROLL)) {
++				printf("Gatekeeper verification failed or throttled\n");
++				return Free_Return(false, weaver_key, &pwd);
++			}
++			if (response.hardwareAuthToken.mac.size() != 32 ||
++			    !authz->addAuthToken(response.hardwareAuthToken).isOk()) {
++				printf("Keystore rejected Gatekeeper result\n");
++				return Free_Return(false, weaver_key, &pwd);
+ 			}
+ 		}
+ 	}
+@@ -884,11 +881,20 @@
+ 		std::string spblob_path = spblob_path_char;
+ 		KeystoreInfo keystore_info;
+ 		std::string handle_str = keystore_info.getHandle(user_id);
+-		printf("Handle is '%s'\n", handle_str.c_str());
++		if (handle_str.empty()) return -1;
+ 		password_data_struct pwd;
+ 		if (!Get_Password_Data(spblob_path, handle_str, &pwd)) {
+-			printf("Failed to Get_Password_Data\n");
+-			return 0;
++			// A missing .pwd is normal only for an unprotected synthetic password.
++			auto dir = opendir(spblob_path.c_str());
++			if (!dir) return -1;
++			bool protected_user = false;
++			while (auto entry = readdir(dir)) {
++				std::string name(entry->d_name);
++				if (name.size() >= 4 && name.compare(name.size()-4, 4, ".pwd") == 0)
++					protected_user = true;
++			}
++			closedir(dir);
++			return protected_user ? -1 : 0;
+ 		}
+ 		// In Android type 1 is pattern
+ 		// In Android <11 type 2 is PIN or password
+@@ -906,6 +912,7 @@
+ 			printf("password type: PIN\n");
+ 			return 3; // In TWRP this means PIN
+ 		}
++		if (pwd.password_type != -1) return -1;
+ 		printf("using default password\n");
+ 		return 0; // We'll try the default password
+ 	}
+--- a/Decrypt.h
++++ b/Decrypt.h
+@@ -34,7 +34,7 @@
+ 
+ namespace android {
+ namespace keystore {
+-    void copySqliteDb();
++    bool copySqliteDb();
+     int Get_Password_Type(const userid_t user_id, std::string& filename);
+     bool Decrypt_DE();
+     bool Decrypt_User(const userid_t user_id, const std::string& Password);
+--- a/KeystoreInfo.cpp
++++ b/KeystoreInfo.cpp
+@@ -50,9 +50,10 @@
+ 	sqlite3_stmt *stmt;
+ 	char *err_msg = 0;
+ 
+-	rc = sqlite3_open("/data/system/locksettings.db", &db);
++	rc = sqlite3_open_v2("/data/system/locksettings.db", &db, SQLITE_OPEN_READONLY, nullptr);
+ 	if (rc) {
+ 		fprintf(stderr, "Can't open database: %s\n", sqlite3_errmsg(db));
++		sqlite3_close(db);
+ 		return "";
+ 	}
+ 	std::string sql = "SELECT * FROM locksettings WHERE name = 'sp-handle' AND user = " + std::to_string(user_id);
+@@ -67,6 +68,8 @@
+ 	}
+ 	if (rc != SQLITE_DONE) {
+ 		fprintf(stderr, "error: %s\n", sqlite3_errmsg(db));
++		sqlite3_finalize(stmt);
++		sqlite3_close(db);
+ 		return "";
+ 	}
+ 	sqlite3_finalize(stmt);

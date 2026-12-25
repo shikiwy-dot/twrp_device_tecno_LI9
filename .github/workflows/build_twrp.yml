@@ -12,10 +12,10 @@ on:
           - twrp-14.1
   push:
     branches:
-      - main
+      - li9-v3-review
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -89,13 +89,18 @@ jobs:
           fi
           ~/bin/repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b "$BRANCH"
           ~/bin/repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
-          echo "Applying TWRP 14.1 Gerrit fixes (8745 fscrypt/libtar + 8739 task_profiles)..."
+          echo "Applying LI9 changes to TWRP 8745/16 with task_profiles..."
           (
             cd ~/twrp/bootable/recovery
             git fetch https://gerrit.twrp.me/android_bootable_recovery refs/changes/45/8745/16
             git checkout FETCH_HEAD
-            git fetch https://gerrit.twrp.me/android_bootable_recovery refs/changes/39/8739/4
-            git cherry-pick FETCH_HEAD || git cherry-pick --abort
+            test "$(git rev-parse HEAD)" = 36aebe6590b6c9fa573dd71f22d1881c665ea9d1
+            # 8745/16 already contains the task_profiles dependency from 8739.
+            grep -q '^[[:space:]]*task_profiles.json$' prebuilt/Android.mk
+            git apply "$GITHUB_WORKSPACE/device/tecno/LI9/patches/recovery.patch"
+            cd ~/twrp/system/vold
+            test "$(git rev-parse HEAD)" = 8e2fb2556d9d4d0b2ad5fea2e301d7c445a1ddb5
+            git apply "$GITHUB_WORKSPACE/device/tecno/LI9/patches/vold.patch"
             git log -n 4 --oneline
           )
           rm -rf ~/twrp/.repo
@@ -132,27 +137,26 @@ jobs:
             m vendorbootimage -j4
           fi
 
-      - name: Repack Dual-Ramdisk vendor_boot & Verify
+      - name: Stage recovery build for local validation
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/output"
-          python3 "$GITHUB_WORKSPACE/device/tecno/LI9/scripts/repack_vendor_boot.py" "$HOME/twrp" "$GITHUB_WORKSPACE/output"
-          cp ~/twrp/out/target/product/LI9/vendor_boot.img "$GITHUB_WORKSPACE/output/raw-aosp-vendor_boot.img" || true
-          cp ~/twrp/out/target/product/LI9/ramdisk-recovery.img "$GITHUB_WORKSPACE/output/ramdisk-recovery.img" || true
-          ls -lh "$GITHUB_WORKSPACE/output"
-
-      - name: Upload Artifacts
-        uses: actions/upload-artifact@v4
+          set -eu
+          cd "$HOME/twrp/out/target/product/LI9"
+          dst="$GITHUB_WORKSPACE/output"
+          mkdir -p "$dst/lib64"
+          if test -s ramdisk-recovery.img; then
+            cp ramdisk-recovery.img "$dst/"
+          else
+            cp vendor_boot.img "$dst/raw-vendor_boot.img"
+          fi
+          for so in android.hardware.gatekeeper-V1-ndk android.hardware.security.keymint-V3-ndk android.hardware.security.rkp-V3-ndk android.hardware.confirmationui-V1-ndk android.security.aaid_aidl-cpp android.system.keystore2-V4-ndk android.system.suspend-V1-ndk libsysutils; do
+            if test -s "system/lib64/$so.so"; then
+              cp -L "system/lib64/$so.so" "$dst/lib64/"
+            fi
+          done
+          sha256sum "$dst/"*.img
+      - uses: actions/upload-artifact@v4
         with:
-          name: TWRP-TECNO-LI9-vendor_boot
-          path: output/*
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: build-${{ github.run_number }}
-          name: TWRP 14.1 TECNO LI9 (Build #${{ github.run_number }})
-          body: |
-            Automated TWRP 14.1 build for TECNO LI9 (Pova 6 Pro 5G / mt6833 / Android 15 / Trustonic KeyMint 3.0).
-            - Dual-ramdisk `vendor_boot` v4: preserves stock `Ramdisk[0]` (`PLATFORM`) and stock `dtb` identically.
-            - `twrp-TECNO-LI9-vendor_boot.img` is padded to 64 MB with an AVB hash footer.
-          files: output/twrp-TECNO-LI9-vendor_boot.img
+          name: LI9-recovery-components
+          path: output/
+          if-no-files-found: error
+          retention-days: 3

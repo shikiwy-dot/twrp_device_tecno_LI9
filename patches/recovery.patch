@@ -1,0 +1,254 @@
+--- a/partition.cpp
++++ b/partition.cpp
+@@ -792,14 +792,33 @@
+ 	ExcludeAll(Mount_Point + "/per_boot"); // removed each boot by init
+ 	ExcludeAll(Mount_Point + "/gsi"); // cow devices
+ 
+-		// In TWRP 14.1, decryption is handled by the Decrypt class via user input.
+-	// We just set the state here to indicate FBE is present.
+-	PartitionManager.Set_Crypto_State();
++	// Populate the user list only after vold has installed DE policies.
+ 	Is_Encrypted = true;
+ 	Is_Decrypted = false;
+ 	DataManager::SetValue(TW_IS_ENCRYPTED, 1);
+-	DataManager::SetValue(TW_CRYPTO_PWTYPE, 0);
+-	DataManager::SetValue("tw_crypto_pwtype_0", 0);
++	DataManager::SetValue(TW_IS_DECRYPTED, 0);
++	if (!android::keystore::Decrypt_DE()) {
++		LOGERR("Failed to initialize DE storage\n");
++		return false;
++	}
++	PartitionManager.Parse_Users();
++	int pwd_type = -1;
++	for (const auto& user : *PartitionManager.Get_Users_List()) {
++		if (user.userId == "0") {
++			pwd_type = user.type;
++		} else {
++			ExcludeAll(Mount_Point + "/system_de/" + user.userId + "/spblob");
++			for (const auto* name : {"gatekeeper.password.key", "gatekeeper.pattern.key",
++			                        "locksettings.db", "locksettings.db-wal"})
++				ExcludeAll(Mount_Point + "/system/users/" + user.userId + "/" + name);
++		}
++	}
++	if (pwd_type < 0) {
++		LOGERR("Owner missing or credential type unavailable\n");
++		return false;
++	}
++	DataManager::SetValue(TW_CRYPTO_PWTYPE, pwd_type);
++	DataManager::SetValue("tw_crypto_pwtype_0", pwd_type);
+ 	DataManager::SetValue(TW_CRYPTO_PASSWORD, "");
+ 	DataManager::SetValue("tw_crypto_display", "");
+ 	return true;
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -586,6 +586,15 @@
+ 	#ifdef TW_INCLUDE_CRYPTO
+ 	TWPartition* Decrypt_Data = Find_Partition_By_Path("/data");
+ 	if (Decrypt_Data && Decrypt_Data->Is_Encrypted && !Decrypt_Data->Is_Decrypted) {
++		// vendor is a logical device created during Process_Fstab.
++		int attempts = 300;
++		while (android::base::GetProperty("recovery.trustonic.ready", "0") != "1") {
++			if (--attempts <= 0) {
++				LOGERR("Trustonic startup timed out, leaving storage locked\n");
++				return;
++			}
++			usleep(100000);
++		}
+ 		Set_Crypto_State();
+ 		TWPartition* Key_Directory_Partition = Find_Partition_By_Path(Decrypt_Data->Key_Directory);
+ 		if (Key_Directory_Partition != nullptr)
+@@ -595,7 +604,7 @@
+ 			Set_Crypto_Type("file");
+ #ifdef TW_INCLUDE_FBE_METADATA_DECRYPT
+ #ifdef USE_FSCRYPT
+-			if (android::vold::fscrypt_mount_metadata_encrypted(Decrypt_Data->Actual_Block_Device, Decrypt_Data->Mount_Point, false, false, Decrypt_Data->Current_File_System, TWFunc::Path_Exists(additional_fstab) ? additional_fstab : "")) {
++			if (android::vold::fscrypt_mount_metadata_encrypted(Decrypt_Data->Actual_Block_Device, Decrypt_Data->Mount_Point, false, false, Decrypt_Data->Current_File_System, "" /* zoned_device */, TWFunc::Path_Exists(additional_fstab) ? additional_fstab : "")) {
+ 				std::string crypto_blkdev = android::base::GetProperty("ro.crypto.fs_crypto_blkdev", "error");
+ 				Decrypt_Data->Decrypted_Block_Device = crypto_blkdev;
+ 				LOGINFO("Successfully decrypted metadata encrypted data partition with new block device: '%s'\n", crypto_blkdev.c_str());
+@@ -607,19 +616,31 @@
+ 				if (Decrypt_Data->Mount(false)) {
+ 					if (!Decrypt_Data->Decrypt_FBE_DE()) {
+ 						LOGERR("Unable to decrypt FBE device\n");
++						Decrypt_Data->Is_Decrypted = false;
++						return;
+ 					}
+ 
+ 				} else {
+ 					LOGINFO("Failed to mount data after metadata decrypt\n");
++				Decrypt_Data->Is_Decrypted = false;
++				return;
+ 				}
+ 			} else {
+ 				LOGINFO("Unable to decrypt metadata encryption\n");
++				Decrypt_Data->Is_Decrypted = false;
++				return;
+ 			}
+ #else
+ 			LOGERR("Metadata FBE decrypt support not present in this TWRP\n");
+ #endif
+ 		}
+ 		if (Decrypt_Data->Is_FBE) {
++			if (!android::keystore::copySqliteDb()) {
++				LOGERR("Failed to stage Keystore database after DE\n");
++				DataManager::SetValue(TW_CRYPTO_PWTYPE, 0);
++				Users_List.clear();
++				return;
++			}
+ 			if (DataManager::GetIntValue(TW_CRYPTO_PWTYPE) == 0) {
+ 				if (Decrypt_Device("!") == 0) {
+ 					gui_msg("decrypt_success=Successfully decrypted with default password.");
+@@ -1994,6 +2015,7 @@
+ 
+ void TWPartitionManager::Parse_Users() {
+ #ifdef TW_INCLUDE_FBE
++	Users_List.clear();
+ 	char user_check_result[PROPERTY_VALUE_MAX];
+ 	for (int userId = 0; userId <= 9999; userId++) {
+ 		string prop = "twrp.user." + to_string(userId) + ".decrypt";
+@@ -2006,35 +2028,8 @@
+ 			struct users_struct user;
+ 			user.userId = to_string(userId);
+ 
+-			// Attempt to get name of user. Fallback to user ID if this fails.
+-			std::string path = "/data/system/users/" + to_string(userId) + ".xml";
+-			if (!TWFunc::Check_Xml_Format(path)) {
+-				string oldpath = path;
+-				if (TWFunc::abx_to_xml(oldpath, path)) {
+-					LOGINFO("Android 12+: '%s' has been converted into plain text xml (for user %s).\n", oldpath.c_str(), user.userId.c_str());
+-				}
+-			}
+-			char* userFile = PageManager::LoadFileToBuffer(path, NULL);
+-			if (userFile == NULL) {
+-				user.userName = to_string(userId);
+-			}
+-			else {
+-				xml_document<> *userXml = new xml_document<>();
+-				userXml->parse<0>(userFile);
+-				xml_node<>* userNode = userXml->first_node("user");
+-				if (userNode == nullptr) {
+-					user.userName = to_string(userId);
+-				} else {
+-					xml_node<>* nameNode = userNode->first_node("name");
+-					if (nameNode == nullptr)
+-						user.userName = to_string(userId);
+-					else {
+-						string userName = nameNode->value();
+-						user.userName = userName + " (" + to_string(userId) + ")";
+-					}
+-				}
+-			}
+-
++			// Numeric IDs avoid reading or converting private user profile XML.
++			user.userName = user.userId;
+ 			string filename;
+ 			user.type = android::keystore::Get_Password_Type(userId, filename);
+ 
+@@ -2069,7 +2064,7 @@
+ 
+ void TWPartitionManager::Check_Users_Decryption_Status() {
+ #ifdef TW_INCLUDE_FBE
+-	int all_is_decrypted = 1;
++	int all_is_decrypted = !Users_List.empty();
+ 	std::vector<users_struct>::iterator iter;
+ 	for (iter = Users_List.begin(); iter != Users_List.end(); iter++) {
+ 		if (!(*iter).isDecrypted) {
+@@ -2108,42 +2103,25 @@
+ 		if (!Mount_By_Path("/data", true)) // /data has to be mounted for FBE
+ 			return -1;
+ 
+-		bool user_need_decrypt = false;
+-		std::vector<users_struct>::iterator iter;
+-		for (iter = Users_List.begin(); iter != Users_List.end(); iter++) {
+-			if (atoi((*iter).userId.c_str()) == user_id && !(*iter).isDecrypted) {
+-				user_need_decrypt = true;
+-			}
+-		}
+-		if (!user_need_decrypt) {
+-			LOGINFO("User %d does not require decryption\n", user_id);
+-			return 0;
+-		}
+-
+-		int retry_count = 10;
+-		while (!TWFunc::Path_Exists("/data/system/users/gatekeeper.password.key") && --retry_count)
+-			usleep(2000); // A small sleep is needed after mounting /data to ensure reliable decrypt...maybe because of DE?
++		bool found = false;
++		for (const auto& user : Users_List) {
++			if (user.userId != to_string(user_id)) continue;
++			if (user.isDecrypted) return 0;
++			if (user.type < 0 || (Password == "!" && user.type != 0)) return -1;
++			found = true;
++			break;
++		}
++		if (!found) {
++			LOGERR("FBE user %d not initialized\n", user_id);
++			return -1;
++		}
++
+ 		gui_msg(Msg("decrypting_user_fbe=Attempting to decrypt FBE for user {1}...")(user_id));
+ 		if (android::keystore::Decrypt_User(user_id, Password)) {
+ 			gui_msg(Msg("decrypt_user_success_fbe=User {1} Decrypted Successfully")(user_id));
+ 			Mark_User_Decrypted(user_id);
+ 			if (user_id == 0) {
+-				// When decrypting user 0 also try all other users
+-				std::vector<users_struct>::iterator iter;
+-				for (iter = Users_List.begin(); iter != Users_List.end(); iter++) {
+-					if ((*iter).userId == "0" || (*iter).isDecrypted)
+-						continue;
+-
+-					int tmp_user_id = atoi((*iter).userId.c_str());
+-					gui_msg(Msg("decrypting_user_fbe=Attempting to decrypt FBE for user {1}...")(tmp_user_id));
+-					if (android::keystore::Decrypt_User(tmp_user_id, Password) ||
+-					(Password != "!" && android::keystore::Decrypt_User(tmp_user_id, "!"))) { // "!" means default password
+-						gui_msg(Msg("decrypt_user_success_fbe=User {1} Decrypted Successfully")(tmp_user_id));
+-						Mark_User_Decrypted(tmp_user_id);
+-					} else {
+-						gui_msg(Msg("decrypt_user_fail_fbe=Failed to decrypt user {1}")(tmp_user_id));
+-					}
+-				}
++				// Other profiles must be authenticated separately.
+ 				Post_Decrypt("");
+ 			}
+ 
+--- a/twrp.cpp
++++ b/twrp.cpp
+@@ -224,9 +224,6 @@
+ 	}
+ 	LOGINFO("Backup of TWRP ramdisk done.\n");
+ #endif
+-#ifdef TW_INCLUDE_CRYPTO
+-	android::keystore::copySqliteDb();
+-#endif
+ 	Decrypt_Page(skip_decryption, datamedia);
+ 
+ 	// Check for and load custom theme if present
+--- a/Android.mk
++++ b/Android.mk
+@@ -339,6 +339,7 @@
+         android.hardware.oemlock@1.0 \
+         libf2fs_sparseblock \
+         libandroidicu.recovery \
++        android.hardware.gatekeeper-V1-ndk \
+         android.hardware.gatekeeper@1.0 \
+         android.hardware.weaver@1.0 \
+         android.frameworks.stats@1.0 \
+--- a/libtar/Android.mk
++++ b/libtar/Android.mk
+@@ -20,6 +20,7 @@
+         libsysutils \
+         libboot_control_client \
+         android.hardware.confirmationui@1.0 \
++        android.hardware.gatekeeper-V1-ndk \
+         android.hardware.gatekeeper@1.0 \
+         android.hardware.keymaster@3.0 \
+         android.hardware.keymaster@4.0 \
+--- a/prebuilt/Android.mk
++++ b/prebuilt/Android.mk
+@@ -203,6 +203,7 @@
+         RECOVERY_LIBRARY_SOURCE_FILES += $(TARGET_OUT_SHARED_LIBRARIES)/libbinder.so
+         RECOVERY_LIBRARY_SOURCE_FILES += $(TARGET_OUT_SHARED_LIBRARIES)/libprotobuf-cpp-lite.so
+         RECOVERY_LIBRARY_SOURCE_FILES += $(TARGET_OUT_SHARED_LIBRARIES)/libsoftkeymasterdevice.so
++        RECOVERY_LIBRARY_SOURCE_FILES += $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.gatekeeper-V1-ndk.so
+         RECOVERY_LIBRARY_SOURCE_FILES += $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.gatekeeper@1.0.so
+         RECOVERY_LIBRARY_SOURCE_FILES += $(TARGET_OUT_SHARED_LIBRARIES)/libkeystore2_aaid.so
+         RECOVERY_LIBRARY_SOURCE_FILES += $(TARGET_OUT_SHARED_LIBRARIES)/libkeystore2_apc_compat.so
