@@ -117,6 +117,11 @@ jobs:
           mkdir -p ~/twrp/device/tecno/
           cp -r "$GITHUB_WORKSPACE/device/tecno/LI9" ~/twrp/device/tecno/LI9
           chmod +x ~/twrp/device/tecno/LI9/recovery/root/system/bin/twrp_trustonic_setup.sh
+          # The real /vendor is unmounted before the Gatekeeper TA loads.
+          # Keep an identical, read-only view in the underlying recovery root.
+          app_dir="$HOME/twrp/device/tecno/LI9/recovery/root/vendor/app"
+          mkdir -p "$app_dir"
+          ln -s /mnt/vendor_real/app/mcRegistry "$app_dir/mcRegistry"
 
       - name: Patch Build System for rsync & -ndk_platform
         run: |

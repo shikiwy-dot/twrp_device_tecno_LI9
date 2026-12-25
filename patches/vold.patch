@@ -101,7 +101,7 @@
  		std::string defpassword = "default-password";
  		memcpy(password_token, defpassword.data(), defpassword.length());
  	}
-@@ -788,73 +822,36 @@
+@@ -788,73 +822,54 @@
  		memcpy((void*)&application_id[0], (void*)&password_token[0], PASSWORD_TOKEN_SIZE);
  		memcpy((void*)&application_id[PASSWORD_TOKEN_SIZE], secdiscardable, SHA512_DIGEST_LENGTH);
  		if (Password != "!") {
@@ -191,11 +191,29 @@
 +			std::vector<uint8_t> provided(tokenData, tokenData + SHA512_DIGEST_LENGTH);
 +			free(tokenData);
 +			::aidl::android::hardware::gatekeeper::GatekeeperVerifyResponse response{};
++			// The daemon loads the Gatekeeper TA on demand, after /vendor may be unmounted.
++			struct stat registry{};
++			if (stat("/vendor/app/mcRegistry", &registry) != 0 || !S_ISDIR(registry.st_mode)) {
++				printf("Trustonic registry unavailable, verification skipped\n");
++				return Free_Return(false, weaver_key, &pwd);
++			}
 +			auto status = gk->verify(fakeUid(user_id), 0,
 +					std::vector<uint8_t>(handle, handle + pwd.handle_len), provided, &response);
-+			if (!status.isOk() || (response.statusCode != Gatekeeper::STATUS_OK &&
-+			                       response.statusCode != Gatekeeper::STATUS_REENROLL)) {
-+				printf("Gatekeeper verification failed or throttled\n");
++			// Log the failure class only. Never retry or expose credential or token data.
++			if (!status.isOk()) {
++				if (status.getExceptionCode() == EX_SERVICE_SPECIFIC)
++					printf("Gatekeeper returned service error %d\n", static_cast<int>(status.getServiceSpecificError()));
++				else
++					printf("Gatekeeper Binder exception %d\n", static_cast<int>(status.getExceptionCode()));
++				return Free_Return(false, weaver_key, &pwd);
++			}
++			if (response.statusCode == Gatekeeper::ERROR_RETRY_TIMEOUT) {
++				printf("Gatekeeper requested a retry delay of %d ms\n", static_cast<int>(response.timeoutMs));
++				return Free_Return(false, weaver_key, &pwd);
++			}
++			if (response.statusCode != Gatekeeper::STATUS_OK &&
++			    response.statusCode != Gatekeeper::STATUS_REENROLL) {
++				printf("Gatekeeper did not verify, HAL status %d\n", static_cast<int>(response.statusCode));
 +				return Free_Return(false, weaver_key, &pwd);
 +			}
 +			if (response.hardwareAuthToken.mac.size() != 32 ||
@@ -205,7 +223,7 @@
  			}
  		}
  	}
-@@ -884,11 +881,20 @@
+@@ -884,11 +899,20 @@
  		std::string spblob_path = spblob_path_char;
  		KeystoreInfo keystore_info;
  		std::string handle_str = keystore_info.getHandle(user_id);
@@ -229,7 +247,7 @@
  		}
  		// In Android type 1 is pattern
  		// In Android <11 type 2 is PIN or password
-@@ -906,6 +912,7 @@
+@@ -906,6 +930,7 @@
  			printf("password type: PIN\n");
  			return 3; // In TWRP this means PIN
  		}

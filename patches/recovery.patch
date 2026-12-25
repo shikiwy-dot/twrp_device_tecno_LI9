@@ -41,7 +41,44 @@
  	return true;
 --- a/partitionmanager.cpp
 +++ b/partitionmanager.cpp
-@@ -586,6 +586,15 @@
+@@ -126,7 +126,7 @@
+ extern bool datamedia;
+ std::vector<users_struct> Users_List;
+ 
+-std::string additional_fstab = "/etc/additional.fstab";
++std::string additional_fstab = "/tmp/li9.additional.fstab";
+ 
+ TWPartitionManager::TWPartitionManager(void) {
+ 	mtp_was_enabled = false;
+@@ -334,7 +334,7 @@
+ parse:
+ #endif
+ 	fstabFile = fopen(Fstab_Filename.c_str(), "rt");
+-	if (!parse_userdata && fstabFile == NULL) {
++	if (fstabFile == NULL) {
+ 		LOGERR("Critical Error: Unable to open fstab at '%s'.\n", Fstab_Filename.c_str());
+ 		return false;
+ 	} else
+@@ -421,10 +421,14 @@
+ 		// Now Fetch the additional fstab
+ 		if (TWFunc::Find_Fstab(Fstab_Filename)) {
+ 			LOGINFO("Fstab: %s\n", Fstab_Filename.c_str());
+-			TWFunc::copy_file(Fstab_Filename, additional_fstab, 0600, false);
+-			Fstab_Filename = additional_fstab;
+-			property_set("fstab.additional", "1");
+-			goto parse;
++			if (TWFunc::copy_file(Fstab_Filename, additional_fstab, 0600, false) == 0) {
++				Fstab_Filename = additional_fstab;
++				property_set("fstab.additional", "1");
++				goto parse;
++			}
++			LOGERR("Cannot stage vendor fstab, keeping recovery fstab\n");
++			additional_fstab.clear();
++			property_set("fstab.additional", "0");
+ 		} else {
+ 			LOGINFO("Unable to parse vendor fstab\n");
+ 		}
+@@ -586,6 +590,15 @@
  	#ifdef TW_INCLUDE_CRYPTO
  	TWPartition* Decrypt_Data = Find_Partition_By_Path("/data");
  	if (Decrypt_Data && Decrypt_Data->Is_Encrypted && !Decrypt_Data->Is_Decrypted) {
@@ -57,7 +94,7 @@
  		Set_Crypto_State();
  		TWPartition* Key_Directory_Partition = Find_Partition_By_Path(Decrypt_Data->Key_Directory);
  		if (Key_Directory_Partition != nullptr)
-@@ -595,7 +604,7 @@
+@@ -595,7 +608,7 @@
  			Set_Crypto_Type("file");
  #ifdef TW_INCLUDE_FBE_METADATA_DECRYPT
  #ifdef USE_FSCRYPT
@@ -66,7 +103,7 @@
  				std::string crypto_blkdev = android::base::GetProperty("ro.crypto.fs_crypto_blkdev", "error");
  				Decrypt_Data->Decrypted_Block_Device = crypto_blkdev;
  				LOGINFO("Successfully decrypted metadata encrypted data partition with new block device: '%s'\n", crypto_blkdev.c_str());
-@@ -607,19 +616,31 @@
+@@ -607,19 +620,31 @@
  				if (Decrypt_Data->Mount(false)) {
  					if (!Decrypt_Data->Decrypt_FBE_DE()) {
  						LOGERR("Unable to decrypt FBE device\n");
@@ -98,7 +135,7 @@
  			if (DataManager::GetIntValue(TW_CRYPTO_PWTYPE) == 0) {
  				if (Decrypt_Device("!") == 0) {
  					gui_msg("decrypt_success=Successfully decrypted with default password.");
-@@ -1994,6 +2015,7 @@
+@@ -1994,6 +2019,7 @@
  
  void TWPartitionManager::Parse_Users() {
  #ifdef TW_INCLUDE_FBE
@@ -106,7 +143,7 @@
  	char user_check_result[PROPERTY_VALUE_MAX];
  	for (int userId = 0; userId <= 9999; userId++) {
  		string prop = "twrp.user." + to_string(userId) + ".decrypt";
-@@ -2006,35 +2028,8 @@
+@@ -2006,35 +2032,8 @@
  			struct users_struct user;
  			user.userId = to_string(userId);
  
@@ -144,7 +181,7 @@
  			string filename;
  			user.type = android::keystore::Get_Password_Type(userId, filename);
  
-@@ -2069,7 +2064,7 @@
+@@ -2069,7 +2068,7 @@
  
  void TWPartitionManager::Check_Users_Decryption_Status() {
  #ifdef TW_INCLUDE_FBE
@@ -153,7 +190,7 @@
  	std::vector<users_struct>::iterator iter;
  	for (iter = Users_List.begin(); iter != Users_List.end(); iter++) {
  		if (!(*iter).isDecrypted) {
-@@ -2108,42 +2103,25 @@
+@@ -2108,42 +2107,25 @@
  		if (!Mount_By_Path("/data", true)) // /data has to be mounted for FBE
  			return -1;
  
